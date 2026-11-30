@@ -2,11 +2,13 @@
 
 Routes
 ------
-GET  /                 status page
-POST /init             seal root + chunk count (form or JSON)
+GET  /                 status page (+ trace search form when enabled)
+POST /init             seal root + chunk count (form or JSON); optional
+                       ``log_search`` flag opens the trace retrieval lane
 POST /chunks           upload one log chunk: multipart fields index, body
 POST /proofs           upload a subtree path proof: level, index, digest, path
 GET  /download/<int>   download a chunk iff its subtree is verified
+GET  /search           exact trace_id lookup (JSON or rendered page)
 POST /reset            wipe all state (operator / tests)
 
 Every mutating route answers JSON when called with ``Accept: application/json``
@@ -57,14 +59,37 @@ def create_app(data_dir: str | os.PathLike | None = None) -> Flask:
     @app.get("/")
     def index():
         snap = store.snapshot()
+        search_result = None
+        trace_id = ""
+        if snap["initialized"] and snap["log_search_enabled"]:
+            trace_id = request.args.get("trace_id", "")
+            if trace_id:
+                try:
+                    search_result = store.search_trace(trace_id)
+                except RecoveryError as exc:
+                    flash(str(exc), "error")
         return render_template(
             "index.html", s=snap, bad_statuses=BAD_STATUSES,
             min_leaves=merkle.MIN_LEAVES, max_leaves=merkle.MAX_LEAVES,
+            search_result=search_result, search_trace_id=trace_id,
         )
 
     @app.get("/snapshot")
     def snapshot():
         return jsonify(store.snapshot())
+
+    @app.get("/search")
+    def search():
+        try:
+            trace_id = request.args.get("trace_id", "")
+            if not trace_id:
+                raise RecoveryError("missing query parameter 'trace_id'")
+            result = store.search_trace(trace_id)
+        except RecoveryError as exc:
+            return fail(exc, status=400)
+        if wants_json():
+            return jsonify({"ok": True, "result": result})
+        return redirect(url_for("index", trace_id=trace_id))
 
     @app.post("/init")
     def init_job():
@@ -72,8 +97,16 @@ def create_app(data_dir: str | os.PathLike | None = None) -> Flask:
             payload = request.get_json(silent=True) or request.form
             leaf_count = int(payload["leaf_count"])
             root_hex = str(payload["root"]).strip()
-            store.initialize(leaf_count, root_hex)
-            msg = f"job sealed: {leaf_count} chunks, root {root_hex[:16]}…"
+            raw_flag = payload.get("log_search", False)
+            if isinstance(raw_flag, str):
+                log_search = raw_flag.lower() in ("1", "true", "on", "yes")
+            else:
+                log_search = bool(raw_flag)
+            store.initialize(leaf_count, root_hex, log_search=log_search)
+            msg = (
+                f"job sealed: {leaf_count} chunks, root {root_hex[:16]}…"
+                + ("，日志检索已开启" if log_search else "")
+            )
         except (KeyError, TypeError, ValueError) as exc:
             return fail(exc if isinstance(exc, RecoveryError)
                         else RecoveryError(f"bad input: {exc}"))
@@ -111,10 +144,17 @@ def create_app(data_dir: str | os.PathLike | None = None) -> Flask:
                         else RecoveryError(f"bad input: {exc}"))
         if wants_json():
             return jsonify({"ok": True, "report": report})
+        extra = ""
+        if report.get("log_index"):
+            li = report["log_index"]
+            extra = (f"；日志索引 +{li['lines_indexed_from_chunk']} 行"
+                     + ("（跨行已合并）" if li["has_head_fragment"]
+                        or li["has_tail_fragment"] else ""))
         flash(
             f"chunk {report['index']} stored; digest reads "
             f"{report['digest_reads']}/{report['budget']}, body re-reads 0"
-            + (" (verified now)" if report["verified_now"] else ""),
+            + (" (verified now)" if report["verified_now"] else "")
+            + extra,
             "ok" if report["verified_now"] else "info",
         )
         return redirect(url_for("index"))

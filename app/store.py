@@ -35,7 +35,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import merkle
+from . import logindex, merkle
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -61,6 +61,35 @@ CREATE TABLE IF NOT EXISTS counters (
     key   TEXT PRIMARY KEY,
     value INTEGER NOT NULL
 );
+-- Log-search side state (only populated when log_search was enabled at seal)
+CREATE TABLE IF NOT EXISTS log_chunks (
+    chunk_idx          INTEGER PRIMARY KEY,
+    ends_with_newline  INTEGER NOT NULL,
+    head_start         INTEGER,
+    head_end           INTEGER,
+    head_data          BLOB,
+    lead_start         INTEGER,
+    lead_end           INTEGER,
+    lead_data          BLOB,
+    first_start        INTEGER,
+    first_end          INTEGER,
+    first_data         BLOB,
+    indexed_at         REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS log_lines (
+    -- one row per indexable line; cross-chunk lines get one merged row
+    line_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id     TEXT NOT NULL,
+    head_chunk   INTEGER NOT NULL,   -- chunk containing the line start
+    head_start   INTEGER NOT NULL,   -- inclusive offset inside head_chunk
+    head_end     INTEGER NOT NULL,   -- exclusive offset inside head_chunk
+    tail_chunk   INTEGER,            -- None for a single-chunk line
+    tail_start   INTEGER,
+    tail_end     INTEGER,            -- exclusive; equals newline offset + 1
+    line_bytes   INTEGER NOT NULL,   -- full line length including the newline
+    UNIQUE(head_chunk, head_start)
+);
+CREATE INDEX IF NOT EXISTS idx_log_lines_trace ON log_lines(trace_id);
 """
 
 COUNTER_KEYS = (
@@ -72,6 +101,13 @@ COUNTER_KEYS = (
     "proof_path_elements_total",
     "last_chunk_digest_reads",   # read count of the most recent chunk upload
     "last_proof_digest_reads",   # read count of the most recent proof upload
+    # log-search counters
+    "log_lines_indexed",         # log_lines rows currently held
+    "log_malformed_lines",       # lines skipped: not JSON / no string trace_id
+    "log_oversize_lines",        # lines skipped: longer than 64 KiB
+    "log_searches",              # number of trace searches executed
+    "log_hits_verified",         # hits returned behind verified chunks
+    "log_hits_hidden",           # candidate hits hidden behind unverified chunks
 )
 
 # anchor statuses
@@ -106,9 +142,33 @@ class RecoveryStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(SCHEMA)
+        self._migrate_log_schema()
         self._conn.commit()
         self.counters: dict[str, int] = {k: 0 for k in COUNTER_KEYS}
         self._load_counters()
+
+    def _migrate_log_schema(self) -> None:
+        """Add log-search columns to a database created by an older build.
+
+        ``CREATE TABLE IF NOT EXISTS`` skips tables that already exist with an
+        older shape, so add the newer columns explicitly when missing. New
+        deployments are unaffected because every column is already present.
+        """
+        cols = {
+            r[1] for r in self._conn.execute(
+                "PRAGMA table_info(log_chunks)")
+        }
+        if not cols:
+            return
+        add = {
+            "lead_start": "INTEGER", "lead_end": "INTEGER",
+            "lead_data": "BLOB", "first_start": "INTEGER",
+            "first_end": "INTEGER", "first_data": "BLOB",
+        }
+        for name, decl in add.items():
+            if name not in cols:
+                self._conn.execute(
+                    f"ALTER TABLE log_chunks ADD COLUMN {name} {decl}")
 
     # ------------------------------------------------------------------ meta
     @property
@@ -134,8 +194,17 @@ class RecoveryStore:
     def root_hex(self) -> str:
         return self._meta("root") or ""
 
-    def initialize(self, leaf_count: int, root_hex: str) -> None:
-        """Seal a recovery job with the original Merkle root."""
+    @property
+    def log_search_enabled(self) -> bool:
+        return self._meta("log_search") == "1"
+
+    def initialize(self, leaf_count: int, root_hex: str,
+                   log_search: bool = False) -> None:
+        """Seal a recovery job with the original Merkle root.
+
+        ``log_search`` opens the optional trace retrieval lane: uploaded
+        chunks must be non-empty JSONL pieces and are indexed on arrival.
+        """
         with self.lock:
             if self.initialized:
                 raise RecoveryError(
@@ -160,6 +229,7 @@ class RecoveryStore:
                     ("leaf_count", str(leaf_count)),
                     ("root", root.hex()),
                     ("created_at", f"{time.time():.6f}"),
+                    ("log_search", "1" if log_search else "0"),
                 ],
             )
             self._conn.commit()
@@ -171,7 +241,8 @@ class RecoveryStore:
                 p.unlink()
             self._conn.executescript(
                 "DELETE FROM meta; DELETE FROM digests; "
-                "DELETE FROM anchors; DELETE FROM counters;"
+                "DELETE FROM anchors; DELETE FROM counters; "
+                "DELETE FROM log_chunks; DELETE FROM log_lines;"
             )
             self._conn.commit()
             self.counters = {k: 0 for k in COUNTER_KEYS}
@@ -281,6 +352,10 @@ class RecoveryStore:
                 raise VerifiedError(
                     f"chunk {leaf_idx} is already verified and cannot be overwritten"
                 )
+            if self.log_search_enabled and len(data) == 0:
+                raise RecoveryError(
+                    "log retrieval is enabled: uploaded log pieces must be non-empty"
+                )
 
             reads_before = self.counters["digest_reads_total"]
             h = self.height
@@ -358,8 +433,15 @@ class RecoveryStore:
             self._bump("chunk_uploads")
             if replaced:
                 self._bump("chunk_overwrites")
+            log_report: dict | None = None
+            if self.log_search_enabled:
+                # Index the inbound bytes directly: the stored body file is
+                # not re-read, and a re-upload atomically swaps the index to
+                # the current content (old rows for this chunk are purged).
+                log_report = self._index_log_chunk(leaf_idx, data)
             reads = self.counters["digest_reads_total"] - reads_before
             self.counters["last_chunk_digest_reads"] = reads
+            self._recompute_log_line_counter()
             self._persist_counters()
             self._conn.commit()
             return {
@@ -370,6 +452,7 @@ class RecoveryStore:
                 "body_rereads": 0,
                 "status_changes": status_changes,
                 "verified_now": self.leaf_is_verified(leaf_idx),
+                "log_index": log_report,
             }
 
     # ------------------------------------------------------------ proof upload
@@ -437,7 +520,364 @@ class RecoveryStore:
                 "path_elements": len(path),
             }
 
-    # --------------------------------------------------------------- download
+    # ================================================================
+    # Log retrieval lane (JSONL trace index, built from inbound bytes only)
+    # ================================================================
+    def _log_upsert_line(
+        self, trace_id: str,
+        head_chunk: int, head_start: int, head_end: int,
+        tail_chunk: int | None, tail_start: int | None,
+        tail_end: int | None, line_bytes: int,
+    ) -> None:
+        """Idempotent insert of one line keyed by its start position."""
+        self._conn.execute(
+            "INSERT INTO log_lines(trace_id, head_chunk, head_start, head_end,"
+            " tail_chunk, tail_start, tail_end, line_bytes) "
+            "VALUES(?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(head_chunk, head_start) DO NOTHING",
+            (trace_id, head_chunk, head_start, head_end,
+             tail_chunk, tail_start, tail_end, line_bytes),
+        )
+
+    def _delete_log_rows_touching(self, leaf_idx: int) -> None:
+        """Remove every line row whose body touches chunk ``leaf_idx``."""
+        self._conn.execute(
+            "DELETE FROM log_lines WHERE head_chunk=? OR tail_chunk=?",
+            (leaf_idx, leaf_idx),
+        )
+        self._conn.execute("DELETE FROM log_chunks WHERE chunk_idx=?",
+                           (leaf_idx,))
+
+    def _recompute_log_line_counter(self) -> None:
+        row = self._conn.execute("SELECT COUNT(*) FROM log_lines").fetchone()
+        self.counters["log_lines_indexed"] = row[0]
+
+    def _index_log_chunk(self, leaf_idx: int, data: bytes) -> dict:
+        """(Re)build the trace index entries derived from one inbound chunk.
+
+        Only the incoming ``data`` bytes are inspected; stored body files are
+        never opened. Every old row touching this chunk is dropped first, so a
+        re-upload of an unverified chunk makes the index recognise only the
+        current content. Cross-chunk lines are reconciled with both immediate
+        neighbours regardless of arrival order: joining happens when this
+        chunk carries a tail (left neighbour already stored) and again when it
+        supplies a head for an already-stored right neighbour.
+        """
+        scan = logindex.scan_chunk(data)
+        self._delete_log_rows_touching(leaf_idx)
+
+        # Neighbour state captured at their upload time (no body files read).
+        left_row = None
+        if leaf_idx > 0:
+            left_row = self._conn.execute(
+                "SELECT ends_with_newline, head_start, head_end, head_data "
+                "FROM log_chunks WHERE chunk_idx=?", (leaf_idx - 1,)
+            ).fetchone()
+        # The first segment is a tail continuation exactly when the left
+        # neighbour exists and did not end on a newline boundary.
+        first_is_tail = (
+            left_row is not None
+            and left_row["ends_with_newline"] == 0
+            and scan["first"] is not None
+        )
+
+        head = scan["head"]
+        first = scan["first"]
+        lead = first if first_is_tail else None
+        self._conn.execute(
+            "INSERT INTO log_chunks(chunk_idx, ends_with_newline, head_start,"
+            " head_end, head_data, lead_start, lead_end, lead_data,"
+            " first_start, first_end, first_data, indexed_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (leaf_idx, 1 if scan["ends_with_newline"] else 0,
+             head[0] if head else None,
+             head[1] if head else None,
+             head[2] if head else None,
+             lead[0] if lead else None,
+             lead[1] if lead else None,
+             lead[2] if lead else None,
+             first[0] if first else None,
+             first[1] if first else None,
+             first[2] if first else None, time.time()),
+        )
+
+        indexed = malformed = oversize = 0
+
+        # 1) fully enclosed middle lines are always complete lines.
+        for start, end, line in scan["middle"]:
+            tid = logindex.extract_trace_id(line)
+            if tid is None:
+                if len(line) + 1 > logindex.MAX_LINE_BYTES:
+                    oversize += 1
+                else:
+                    malformed += 1
+                continue
+            self._log_upsert_line(
+                tid, leaf_idx, start, end, None, None, None, len(line) + 1
+            )
+            indexed += 1
+
+        # 2) the first segment: a continuation joins the left neighbour's
+        #    head fragment, otherwise it is a complete line of this chunk.
+        if first is not None:
+            f_start, f_end, f_data = first
+            if first_is_tail:
+                if logindex.line_too_long(
+                        left_row["head_data"], len(f_data) + 1):
+                    oversize += 1
+                else:
+                    joined = logindex.join_fragments(
+                        left_row["head_data"], f_data)
+                    tid = logindex.extract_trace_id(joined)
+                    if tid is None:
+                        malformed += 1
+                    else:
+                        self._log_upsert_line(
+                            tid,
+                            leaf_idx - 1,
+                            left_row["head_start"], left_row["head_end"],
+                            leaf_idx, f_start, f_end + 1,
+                            len(joined) + 1,
+                        )
+                        indexed += 1
+            elif scan["has_newline"]:
+                # first segment ends at its own newline: a whole line.
+                tid = logindex.extract_trace_id(f_data)
+                if tid is None:
+                    if len(f_data) + 1 > logindex.MAX_LINE_BYTES:
+                        oversize += 1
+                    else:
+                        malformed += 1
+                else:
+                    self._log_upsert_line(
+                        tid, leaf_idx, f_start, f_end + 1,
+                        None, None, None, len(f_data) + 1
+                    )
+                    indexed += 1
+            # no newline in the chunk: the whole chunk is a head fragment and
+            # the line can only be completed when the right neighbour arrives.
+
+        # 3) join our trailing head fragment with an already-stored right
+        #    neighbour's leading fragment (captured at that neighbour upload).
+        joined_right = False
+        if head is not None and leaf_idx + 1 < self.leaf_count:
+            right_scan = self._leading_fragment(leaf_idx + 1)
+            if right_scan is None:
+                # The right neighbour arrived first and could not classify its
+                # first segment without us: reconstruct the candidate tail
+                # from its stored first segment descriptor.
+                right_scan = self._unclassified_first(leaf_idx + 1, head)
+            if right_scan is not None:
+                joined_right = True
+                r_start, r_end, r_data = right_scan
+                if logindex.line_too_long(head[2], len(r_data) + 1):
+                    oversize += 1
+                else:
+                    joined = logindex.join_fragments(head[2], r_data)
+                    tid = logindex.extract_trace_id(joined)
+                    if tid is None:
+                        malformed += 1
+                    else:
+                        self._log_upsert_line(
+                            tid,
+                            leaf_idx, head[0], head[1],
+                            leaf_idx + 1, r_start, r_end + 1,
+                            len(joined) + 1,
+                        )
+                        indexed += 1
+
+        # 4) A re-upload purges every line row touching this chunk, including
+        #    lines owned by the left neighbour. When this upload is a fresh
+        #    continuation (step 2 already joined it) nothing is needed; when
+        #    the row was previously built through the right-neighbour path and
+        #    this chunk's descriptor changed, rebuild it from the captured
+        #    fragments. Rows are keyed by start position so this is idempotent.
+        if first_is_tail and leaf_idx > 0:
+            existing = self._conn.execute(
+                "SELECT 1 FROM log_lines WHERE head_chunk=? AND head_start=?",
+                (leaf_idx - 1, left_row["head_start"]),
+            ).fetchone()
+            if existing is None:
+                ov, mf = self._rebuild_left_boundary(leaf_idx)
+                oversize += int(ov)
+                malformed += int(mf)
+
+        self.counters["log_malformed_lines"] += malformed
+        self.counters["log_oversize_lines"] += oversize
+        return {
+            "chunk": leaf_idx,
+            "lines_indexed_from_chunk": indexed,
+            "malformed": malformed,
+            "oversize": oversize,
+            "has_head_fragment": head is not None,
+            "has_tail_fragment": first_is_tail,
+            "cross_chunk_joined": first_is_tail or joined_right,
+        }
+
+    def _rebuild_left_boundary(self, leaf_idx: int) -> tuple[bool, bool]:
+        """Reconstruct the cross-chunk line ending inside ``leaf_idx``.
+
+        Uses only fragment bytes captured at upload time. Returns
+        ``(oversize, malformed)`` flags.
+        """
+        left = self._conn.execute(
+            "SELECT head_start, head_end, head_data FROM log_chunks "
+            "WHERE chunk_idx=?", (leaf_idx - 1,)
+        ).fetchone()
+        lead = self._leading_fragment(leaf_idx)
+        if left is None or left["head_data"] is None or lead is None:
+            return False, False
+        l_start, l_end, l_data = left["head_start"], left["head_end"], \
+            left["head_data"]
+        r_start, r_end, r_data = lead
+        if logindex.line_too_long(l_data, len(r_data) + 1):
+            return True, False
+        joined = logindex.join_fragments(l_data, r_data)
+        tid = logindex.extract_trace_id(joined)
+        if tid is None:
+            return False, True
+        self._log_upsert_line(
+            tid,
+            leaf_idx - 1, l_start, l_end,
+            leaf_idx, r_start, r_end + 1, len(joined) + 1,
+        )
+        return False, False
+
+    def _leading_fragment(self, leaf_idx: int) -> tuple[int, int, bytes] | None:
+        """Leading partial line captured for a stored chunk (no body read).
+
+        Returns ``(start, end_exclusive_of_newline, data)``; the terminating
+        newline itself sits at offset ``end_exclusive_of_newline``.
+        """
+        row = self._conn.execute(
+            "SELECT lead_start, lead_end, lead_data FROM log_chunks "
+            "WHERE chunk_idx=?", (leaf_idx,)
+        ).fetchone()
+        if row is None or row["lead_data"] is None:
+            return None
+        return row["lead_start"], row["lead_end"], row["lead_data"]
+
+    def _unclassified_first(
+        self, leaf_idx: int, left_head: tuple
+    ) -> tuple[int, int, bytes] | None:
+        """First segment of a neighbour that arrived before its left chunk.
+
+        When chunk ``leaf_idx`` was stored while its left neighbour was still
+        missing, the segment could not be classified then. Now that the left
+        head fragment exists (``left_head``), treat the stored first segment
+        as a tail continuation. No body file is opened: only the segment
+        captured at upload time is read.
+        """
+        row = self._conn.execute(
+            "SELECT lead_data, first_start, first_end, first_data,"
+            " ends_with_newline FROM log_chunks WHERE chunk_idx=?",
+            (leaf_idx,),
+        ).fetchone()
+        if row is None or row["lead_data"] is not None:
+            return None  # already classified, or no first segment
+        if row["first_data"] is None:
+            return None
+        # Persist the now-known classification so later re-uploads and the
+        # status snapshot see a consistent leading fragment.
+        self._conn.execute(
+            "UPDATE log_chunks SET lead_start=?, lead_end=?, lead_data=? "
+            "WHERE chunk_idx=?",
+            (row["first_start"], row["first_end"], row["first_data"],
+             leaf_idx),
+        )
+        return row["first_start"], row["first_end"], row["first_data"]
+
+    def _verified_leaf_set(self) -> set[int]:
+        """All leaves covered by at least one verified anchor (bulk query)."""
+        n, h = self.leaf_count, self.height
+        verified: set[int] = set()
+        anchors = self._conn.execute(
+            "SELECT level, idx FROM anchors WHERE status=?", (VERIFIED,)
+        ).fetchall()
+        for level, idx in anchors:
+            lo, hi = merkle.subtree_span(n, level, idx)
+            verified.update(range(lo, hi))
+        return verified
+
+    def search_trace(self, trace_id: str) -> dict:
+        """Exact-match retrieval for one trace_id using the index only.
+
+        A hit is returned only when every chunk that carries the line, plus
+        the chunk that determines its line start, is Merkle-verified. No body
+        file is opened: the query touches the trace index and anchor statuses
+        exclusively.
+        """
+        with self.lock:
+            if not self.initialized:
+                raise RecoveryError("initialize the recovery job first")
+            if not self.log_search_enabled:
+                raise RecoveryError(
+                    "log retrieval was not enabled when this job was sealed"
+                )
+            if not isinstance(trace_id, str) or not trace_id:
+                raise RecoveryError("trace_id must be a non-empty string")
+            if len(trace_id) > 512:
+                raise RecoveryError("trace_id too long (max 512 bytes)")
+
+            rows = self._conn.execute(
+                "SELECT head_chunk, head_start, head_end, tail_chunk,"
+                " tail_start, tail_end, line_bytes FROM log_lines "
+                "WHERE trace_id=? ORDER BY line_id",
+                (trace_id,),
+            ).fetchall()
+            verified_leaves = self._verified_leaf_set()
+            n = self.leaf_count
+
+            hits: list[dict] = []
+            hidden = 0
+            for r in rows:
+                chunks = [r["head_chunk"]]
+                if r["tail_chunk"] is not None:
+                    chunks.append(r["tail_chunk"])
+                # The line-start owner is the head chunk; it is already in
+                # ``chunks`` and must be verified like every carrier chunk.
+                gate_ok = all(c in verified_leaves for c in chunks)
+                if not gate_ok:
+                    hidden += 1
+                    continue
+                hit = {
+                    "trace_id": trace_id,
+                    "cross_chunk": r["tail_chunk"] is not None,
+                    "line_bytes": r["line_bytes"],
+                    "ranges": [{
+                        "chunk": r["head_chunk"],
+                        "start": r["head_start"],
+                        "end": r["head_end"],
+                    }],
+                }
+                if r["tail_chunk"] is not None:
+                    hit["ranges"].append({
+                        "chunk": r["tail_chunk"],
+                        "start": r["tail_start"],
+                        "end": r["tail_end"],
+                    })
+                hits.append(hit)
+
+            self._bump("log_searches")
+            self.counters["log_hits_verified"] += len(hits)
+            self.counters["log_hits_hidden"] += hidden
+            self._persist_counters()
+            self._conn.commit()
+
+            unverified = n - sum(
+                1 for i in range(n) if i in verified_leaves
+            )
+            return {
+                "trace_id": trace_id,
+                "hits": hits,
+                "hit_count": len(hits),
+                "hidden_unverified": hidden,
+                "volume_complete": unverified == 0,
+                "unverified_chunks": unverified,
+                "results_may_be_incomplete": unverified > 0 or hidden > 0,
+            }
+
+    # ------------------------------------------------------------- download
     def open_verified_body(self, leaf_idx: int) -> bytes:
         with self.lock:
             if not self.initialized:
@@ -518,6 +958,7 @@ class RecoveryStore:
                 "height": h,
                 "root": self.root_hex,
                 "read_budget_per_chunk": 4 * h,
+                "log_search_enabled": self.log_search_enabled,
                 "counts": counts,
                 "counters": dict(self.counters),
                 "leaves": states,

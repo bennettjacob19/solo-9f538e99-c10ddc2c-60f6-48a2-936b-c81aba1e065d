@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 sample_data/
+sample_log/
 data/
 *.db
 *.db-wal

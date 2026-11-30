@@ -66,6 +66,19 @@
          margin-right:5px; vertical-align:middle; }
   code { color:var(--info); }
   .mono { font-family:ui-monospace,monospace; word-break:break-all; }
+  .checkbox { display:flex; align-items:center; gap:8px; margin-top:14px;
+              color:var(--fg); font-size:13px; }
+  .checkbox input { width:auto; }
+  .search-hit { background:#0c1220; border:1px solid var(--line);
+                border-radius:8px; padding:10px 12px; margin-bottom:8px; }
+  .range-pill { display:inline-block; background:rgba(74,163,255,.15);
+                border:1px solid var(--info); color:var(--info);
+                border-radius:6px; padding:2px 8px; margin:2px 6px 2px 0;
+                font-family:ui-monospace,monospace; font-size:12px; }
+  .warn-box { border:1px solid var(--warn); background:rgba(243,156,18,.12);
+              border-radius:8px; padding:10px 12px; margin-bottom:10px;
+              color:var(--warn); font-size:13px; }
+  .muted { color:var(--muted); }
 </style>
 </head>
 <body>
@@ -85,6 +98,10 @@
     <label>日志片数（{{ min_leaves }}～{{ max_leaves }}，必须是 2 的幂）</label>
     <input type="number" name="leaf_count" required min="{{ min_leaves }}"
            max="{{ max_leaves }}" step="1">
+    <label class="checkbox">
+      <input type="checkbox" name="log_search" value="on" checked>
+      开启日志检索（补传非空 UTF-8 JSONL 片，按 trace_id 建索引）
+    </label>
     <button type="submit">封存恢复任务</button>
   </form>
 </div>
@@ -101,9 +118,70 @@
       <div class="k" style="font-size:11px;color:var(--muted);margin-top:6px">
         每片摘要读取预算（4h）</div>
       <div class="mono">{{ s.read_budget_per_chunk }} 条</div>
+      <div class="k" style="font-size:11px;color:var(--muted);margin-top:6px">
+        日志检索</div>
+      <div class="mono">{{ '已开启' if s.log_search_enabled else '未开启' }}</div>
     </div>
   </div>
 </div>
+
+{% if s.log_search_enabled %}
+<div class="panel">
+  <h2 style="margin-top:0">trace_id 精确查找</h2>
+  <form method="get" action="{{ url_for('search') }}">
+    <label>trace_id（字符串精确匹配；命中需承载片与行首片均已通过原根核验）</label>
+    <input type="text" name="trace_id" required value="{{ search_trace_id }}"
+           placeholder='例如 7f3a-...-c2'>
+    <button type="submit">检索</button>
+  </form>
+  {% if search_result %}
+    {% if search_result.results_may_be_incomplete %}
+    <div class="warn-box">
+      ⚠ 卷尚未核验完成（未核验片 {{ search_result.unverified_chunks }} 个），
+      结果可能不全；另有
+      {{ search_result.hidden_unverified }} 条候选行因所在片未核验被暂隐。
+    </div>
+    {% endif %}
+    <p class="muted">命中 {{ search_result.hit_count }} 条
+      {% if search_result.hidden_unverified %}
+        ｜暂隐（片未核验）{{ search_result.hidden_unverified }} 条
+      {% endif %}
+      ｜整卷核验完成：{{ '是' if search_result.volume_complete else '否' }}
+    </p>
+    {% for hit in search_result.hits %}
+    <div class="search-hit">
+      <div><code>{{ hit.trace_id }}</code>
+        <span class="muted">｜整行 {{ hit.line_bytes }} 字节（含换行）｜
+          {{ '跨片行' if hit.cross_chunk else '单片行' }}</span></div>
+      <div style="margin-top:6px">
+        {% for r in hit.ranges %}
+        <span class="range-pill">片 {{ r.chunk }} 内字节
+          [{{ r.start }}, {{ r.end }})</span>
+        {% endfor %}
+      </div>
+    </div>
+    {% else %}
+    <p class="muted">没有命中已核验范围的行。</p>
+    {% endfor %}
+  {% endif %}
+</div>
+
+<div class="panel">
+  <h2 style="margin-top:0">日志索引计数</h2>
+  <div class="stats">
+    <div class="stat"><div class="k">已索引行（含跨片合并行）</div>
+      <div class="v">{{ s.counters.log_lines_indexed }}</div></div>
+    <div class="stat"><div class="k">检索次数</div>
+      <div class="v">{{ s.counters.log_searches }}</div></div>
+    <div class="stat"><div class="k">已核验命中 / 暂隐候选</div>
+      <div class="v">{{ s.counters.log_hits_verified }}
+        / {{ s.counters.log_hits_hidden }}</div></div>
+    <div class="stat"><div class="k">跳过：格式异常 / 超 64KiB</div>
+      <div class="v">{{ s.counters.log_malformed_lines }}
+        / {{ s.counters.log_oversize_lines }}</div></div>
+  </div>
+</div>
+{% endif %}
 
 <div class="panel">
   <h2 style="margin-top:0">实读计数</h2>
